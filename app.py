@@ -28,21 +28,28 @@ def get_thread_messages(client, channel, thread_ts):
     return resp["messages"]
 
 
+def user_turn(text):
+    return {"type": "user_input", "content": [{"type": "text", "text": text}]}
+
+def model_turn(text):
+    return {"type": "model_output", "content": [{"type": "text", "text": text}]}
+
+
 def to_history(messages, bot_id):
-    """turn slack thread messages into a gemini conversation list"""
     history = []
     for m in messages[-20:]:
         text = m.get("text", "").replace(f"<@{bot_id}>", "").strip()
         if not text:
             continue
-        role = "model" if m.get("user") == bot_id else "user"
-        history.append({"role": role, "content": text})
+        if m.get("user") == bot_id:
+            history.append(model_turn(text))
+        else:
+            history.append(user_turn(text))
 
-    while history and history[0]["role"] == "model":
+    while history and history[0]["type"] == "model_output":
         history.pop(0)
 
     return history
-
 
 def ask_gemini(history):
     try:
@@ -79,7 +86,7 @@ def handle_mention(event, client, context):
             print(f"ERROR FETCHING THREAD: {e}")
 
     if not history:
-        history = [{"role": "user", "content": question}]
+        history = [user_turn(question)]
 
     answer = ask_gemini(history)
 
