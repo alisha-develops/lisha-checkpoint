@@ -1,10 +1,14 @@
 import os
+from dotenv import load_dotenv; load_dotenv()
 import re
 import json
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from slack_bolt import App
 from slack_bolt.adapter.fastapi import SlackRequestHandler
 from web import router as web_router
+from google import genai
+
+gemini = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
 slack_app = App(
     token=os.environ.get("SLACK_BOT_TOKEN"),
@@ -12,6 +16,36 @@ slack_app = App(
     token_verification_enabled=False,
     process_before_response=True,
 )
+
+@slack_app.event("app_mention")
+def handle_mention(event, client, context):
+    bot_id = context["bot_user_id"]
+    question = event["text"].replace(f"<@{bot_id}>", "").strip()
+    thread_ts = event.get("thread_ts") or event["ts"]
+
+    if not question:
+        client.chat_postMessage(
+            channel=event["channel"],
+            thread_ts=thread_ts,
+            text="yes? :O",
+        )
+        return
+
+    try:
+        interaction = gemini.interactions.create(
+            model="gemini-3.5-flash-lite",
+            input=question,
+        )
+        answer = interaction.output_text or "nothing came back :<"
+    except Exception as e:
+        print(f"ERROR FROM GEMINI: {e}")
+        answer = "my brain glitched! try again?"
+
+    client.chat_postMessage(
+        channel=event["channel"],
+        thread_ts=thread_ts,
+        text=answer,
+    )
 
 app = FastAPI()
 handler = SlackRequestHandler(slack_app)
@@ -319,4 +353,6 @@ def submit_daily_update(ack, view, client):
 
 @app.post("/slack/events")
 async def slack_events(req: Request):
+    if req.headers.get("x-slack-retry-num"):
+        return Response(status_code=200)
     return await handler.handle(req)
