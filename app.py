@@ -1,5 +1,5 @@
 import os
-from dotenv import load_dotenv; load_dotenv()
+from dotenv import load_dotenv
 import re
 import json
 from fastapi import FastAPI, Request, Response
@@ -17,40 +17,114 @@ slack_app = App(
     process_before_response=True,
 )
 
+app = FastAPI()
+handler = SlackRequestHandler(slack_app)
+
+app.include_router(web_router)
+
+def get_thread_messages(client, channel, thread_ts):
+    """fetch every message in a thread, oldest first (slack is our memory)"""
+    resp = client.conversations_replies(channel=channel, ts=thread_ts, limit=200)
+    return resp["messages"]
+
+
+def to_history(messages, bot_id):
+    """turn slack thread messages into a gemini conversation list"""
+    history = []
+    for m in messages[-20:]:
+        text = m.get("text", "").replace(f"<@{bot_id}>", "").strip()
+        if not text:
+            continue
+        role = "model" if m.get("user") == bot_id else "user"
+        history.append({"role": role, "content": text})
+
+    while history and history[0]["role"] == "model":
+        history.pop(0)
+
+    return history
+
+
+def ask_gemini(history):
+    try:
+        interaction = gemini.interactions.create(
+            model="gemini-3.5-flash-lite",
+            input=history,
+        )
+        return interaction.output_text
+    except Exception as e:
+        print(f"ERROR FROM GEMINI: {e}")
+        return "my brain glitched! try again?"
+
 @slack_app.event("app_mention")
 def handle_mention(event, client, context):
     bot_id = context["bot_user_id"]
+    channel = event["channel"]
     question = event["text"].replace(f"<@{bot_id}>", "").strip()
     thread_ts = event.get("thread_ts") or event["ts"]
 
     if not question:
         client.chat_postMessage(
-            channel=event["channel"],
+            channel=channel,
             thread_ts=thread_ts,
-            text="yes? :O",
+            text="yes?",
         )
         return
 
-    try:
-        interaction = gemini.interactions.create(
-            model="gemini-3.5-flash-lite",
-            input=question,
-        )
-        answer = interaction.output_text or "nothing came back :<"
-    except Exception as e:
-        print(f"ERROR FROM GEMINI: {e}")
-        answer = "my brain glitched! try again?"
+    history = []
+    if event.get("thread_ts"):
+        try:
+            messages = get_thread_messages(client, channel, event["thread_ts"])
+            history = to_history(messages, bot_id)
+        except Exception as e:
+            print(f"ERROR FETCHING THREAD: {e}")
+
+    if not history:
+        history = [{"role": "user", "content": question}]
+
+    answer = ask_gemini(history)
 
     client.chat_postMessage(
-        channel=event["channel"],
+        channel=channel,
         thread_ts=thread_ts,
         text=answer,
     )
 
-app = FastAPI()
-handler = SlackRequestHandler(slack_app)
 
-app.include_router(web_router)
+@slack_app.event("message")
+def handle_thread_reply(event, client, context):
+    """replies inside a chat thread, no @ needed"""
+    bot_id = context["bot_user_id"]
+    thread_ts = event.get("thread_ts")
+
+    if not thread_ts:
+        return 
+    if event.get("bot_id") or event.get("subtype"):
+        return
+    if f"<@{bot_id}>" in event.get("text", ""):
+        return
+
+    channel = event["channel"]
+
+    try:
+        messages = get_thread_messages(client, channel, thread_ts)
+    except Exception as e:
+        print(f"ERROR FETCHING THREAD: {e}")
+        return
+    
+    if not messages or f"<@{bot_id}>" not in messages[0].get("text", ""):
+        return
+
+    history = to_history(messages, bot_id)
+    if not history:
+        return
+
+    answer = ask_gemini(history)
+
+    client.chat_postMessage(
+        channel=channel,
+        thread_ts=thread_ts,
+        text=answer,
+    )
 
 def trigger_modal(client, trigger_id, channel_id, thread_ts=None):
     metadata = json.dumps({
@@ -112,18 +186,6 @@ def trigger_modal(client, trigger_id, channel_id, thread_ts=None):
     )
 
 
-# @slack_app.command("/lisha-daily")
-# def handle_slash_command(ack, body, client):
-#     ack()
-#     try:
-#         trigger_modal(
-#             client=client,
-#             trigger_id=body["trigger_id"],
-#             channel_id=body["channel_id"]
-#         )
-#     except Exception as e:
-#         print(f"ERROR OPENING MODAL: {e}")
-
 def extract_ts_from_input(text):
     """
     extracts timestamp from either a raw ts string (e.g. 1712345678.123456)
@@ -134,11 +196,11 @@ def extract_ts_from_input(text):
     url_match = re.search(r"/p(\d{10})(\d{6})", text)
     if url_match:
         return f"{url_match.group(1)}.{url_match.group(2)}"
-        
+
     ts_match = re.search(r"\d{10}\.\d{6}", text)
     if ts_match:
         return ts_match.group(0)
-        
+
     return None
 
 @slack_app.command("/lisha-delete")
@@ -178,7 +240,7 @@ def handle_lisha_delete(ack, body, client):
             channel=channel_id,
             ts=target_ts
         )
-        
+
         client.chat_postEphemeral(
             channel=channel_id,
             user=user_id,
@@ -198,7 +260,7 @@ def handle_lisha_delete(ack, body, client):
 @slack_app.action("open_lisha_modal")
 def handle_button_click(ack, body, client):
     ack()
-    
+
     clicker_user_id = body["user"]["id"]
     allowed_user_id = os.environ.get("ALISHA_SLACK_USER_ID")
 
@@ -325,7 +387,7 @@ def submit_daily_update(ack, view, client):
         "text": main_text,
         "blocks": blocks
     }
-    
+
     if thread_ts:
         post_kwargs["thread_ts"] = thread_ts
         post_kwargs["reply_broadcast"] = True
