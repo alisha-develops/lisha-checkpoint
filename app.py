@@ -1,14 +1,15 @@
 import os
 from dotenv import load_dotenv
+
 load_dotenv()
 
-import re
 import json
+import re
 from fastapi import FastAPI, Request, Response
+from google import genai
 from slack_bolt import App
 from slack_bolt.adapter.fastapi import SlackRequestHandler
 from web import router as web_router
-from google import genai
 
 gemini = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
@@ -56,11 +57,39 @@ def ask_gemini(history):
         interaction = gemini.interactions.create(
             model="gemini-3.5-flash-lite",
             input=history,
+            system_instruction=(
+                "adopt the user's tone: casual, lowercase-friendly, direct, candid, and grounded. "
+                "keep answers sharp and helpful without fluff, corporate speak, or forced slang."
+            ),
         )
         return interaction.output_text or "nothing came back! try again?"
     except Exception as e:
         print(f"ERROR FROM GEMINI: {e}")
         return "my brain glitched! try again?"
+
+def run_gemini_reply(client, channel, bot_id, question, thread_ts=None, reply_in_thread=True):
+    history = []
+    if thread_ts:
+        try:
+            messages = get_thread_messages(client, channel, thread_ts)
+            history = to_history(messages, bot_id)
+        except Exception as e:
+            print(f"ERROR FETCHING THREAD: {e}")
+
+    if not history:
+        history = [user_turn(question)]
+
+    answer = ask_gemini(history)
+
+    post_kwargs = {
+        "channel": channel,
+        "text": answer,
+    }
+    if reply_in_thread and thread_ts:
+        post_kwargs["thread_ts"] = thread_ts
+
+    client.chat_postMessage(**post_kwargs)
+
 
 @slack_app.event("app_mention")
 def handle_mention(event, client, context):
@@ -86,29 +115,75 @@ def handle_mention(event, client, context):
         )
         return
 
-    history = []
-    if event.get("thread_ts"):
-        try:
-            messages = get_thread_messages(client, channel, event["thread_ts"])
-            history = to_history(messages, bot_id)
-        except Exception as e:
-            print(f"ERROR FETCHING THREAD: {e}")
+    run_gemini_reply(client, channel, bot_id, question, thread_ts=thread_ts, reply_in_thread=True)
 
-    if not history:
-        history = [user_turn(question)]
+@slack_app.event("message")
+def handle_message(event, client, context):
+    if event.get("bot_id") or event.get("subtype"):
+        return
 
-    answer = ask_gemini(history)
+    bot_id = context["bot_user_id"]
+    channel = event["channel"]
+    channel_type = event.get("channel_type")
+    thread_ts = event.get("thread_ts")
+    text = event.get("text", "")
+    allowed_id = os.environ.get("ALISHA_SLACK_USER_ID")
 
-    client.chat_postMessage(
-        channel=channel,
-        thread_ts=thread_ts,
-        text=answer,
-    )
+    if channel_type == "im":
+        if event.get("user") != allowed_id:
+            client.chat_postMessage(
+                channel=channel,
+                text="alisha cant let u waste her tokens :pensiveline:",
+            )
+            return
+
+        question = text.replace(f"<@{bot_id}>", "").strip()
+        if not question:
+            return
+
+        run_gemini_reply(
+            client,
+            channel,
+            bot_id,
+            question,
+            thread_ts=thread_ts,
+            reply_in_thread=bool(thread_ts),
+        )
+        return
+
+    if not thread_ts:
+        return
+    if f"<@{bot_id}>" in text:
+        return
+
+    try:
+        messages = get_thread_messages(client, channel, thread_ts)
+    except Exception as e:
+        print(f"ERROR FETCHING THREAD: {e}")
+        return
+
+    if not messages or f"<@{bot_id}>" not in messages[0].get("text", ""):
+        return
+
+    if event.get("user") != allowed_id:
+        client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread_ts,
+            text="alisha cant let u waste her tokens :pensiveline:",
+        )
+        return
+
+    question = text.strip()
+    if not question:
+        return
+
+    run_gemini_reply(client, channel, bot_id, question, thread_ts=thread_ts, reply_in_thread=True)
+
 
 def trigger_modal(client, trigger_id, channel_id, thread_ts=None):
     metadata = json.dumps({
         "channel_id": channel_id,
-        "thread_ts": thread_ts
+        "thread_ts": thread_ts,
     })
 
     client.views_open(
@@ -275,7 +350,7 @@ def handle_button_click(ack, body, client):
 async def cron_checkpoint():
     try:
         user_id = os.environ.get("ALISHA_SLACK_USER_ID")
-        channel_id = os.environ.get("SLACK_CHANNEL_ID") 
+        channel_id = os.environ.get("SLACK_CHANNEL_ID")
         parent_msg = slack_app.client.chat_postMessage(
             channel=channel_id,
             text=f"helloo <@{user_id}>! how was your dayy? :3"
@@ -313,7 +388,7 @@ async def cron_checkpoint():
     except Exception as e:
         print(f"ERROR IN CRON CHECKPOINT: {e}")
         return {"status": "error", "message": str(e)}
-    
+
 @slack_app.view("lisha_daily_modal")
 def submit_daily_update(ack, view, client):
     ack()
@@ -339,7 +414,7 @@ def submit_daily_update(ack, view, client):
                 "text": (
                     # f"hi hello <!subteam^{group_id}>!\n"
                     # "here is what lisha has to say today:"
-                    f"hi hello! here is what lisha has to say today:"
+                    "hi hello! here is what lisha has to say today:"
                 )
             }
         },
