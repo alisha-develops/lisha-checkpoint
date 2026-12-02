@@ -1,5 +1,7 @@
 import os
 from dotenv import load_dotenv
+load_dotenv()
+
 import re
 import json
 from fastapi import FastAPI, Request, Response
@@ -27,13 +29,11 @@ def get_thread_messages(client, channel, thread_ts):
     resp = client.conversations_replies(channel=channel, ts=thread_ts, limit=200)
     return resp["messages"]
 
-
 def user_turn(text):
     return {"type": "user_input", "content": [{"type": "text", "text": text}]}
 
 def model_turn(text):
     return {"type": "model_output", "content": [{"type": "text", "text": text}]}
-
 
 def to_history(messages, bot_id):
     history = []
@@ -57,7 +57,7 @@ def ask_gemini(history):
             model="gemini-3.5-flash-lite",
             input=history,
         )
-        return interaction.output_text
+        return interaction.output_text or "nothing came back! try again?"
     except Exception as e:
         print(f"ERROR FROM GEMINI: {e}")
         return "my brain glitched! try again?"
@@ -66,9 +66,18 @@ def ask_gemini(history):
 def handle_mention(event, client, context):
     bot_id = context["bot_user_id"]
     channel = event["channel"]
-    question = event["text"].replace(f"<@{bot_id}>", "").strip()
     thread_ts = event.get("thread_ts") or event["ts"]
+    allowed_id = os.environ.get("ALISHA_SLACK_USER_ID")
 
+    if event.get("user") != allowed_id:
+        client.chat_postMessage(
+            channel=channel,
+            thread_ts=thread_ts,
+            text="alisha cant let u waste her tokens :(",
+        )
+        return
+
+    question = event["text"].replace(f"<@{bot_id}>", "").strip()
     if not question:
         client.chat_postMessage(
             channel=channel,
@@ -87,43 +96,6 @@ def handle_mention(event, client, context):
 
     if not history:
         history = [user_turn(question)]
-
-    answer = ask_gemini(history)
-
-    client.chat_postMessage(
-        channel=channel,
-        thread_ts=thread_ts,
-        text=answer,
-    )
-
-
-@slack_app.event("message")
-def handle_thread_reply(event, client, context):
-    """replies inside a chat thread, no @ needed"""
-    bot_id = context["bot_user_id"]
-    thread_ts = event.get("thread_ts")
-
-    if not thread_ts:
-        return 
-    if event.get("bot_id") or event.get("subtype"):
-        return
-    if f"<@{bot_id}>" in event.get("text", ""):
-        return
-
-    channel = event["channel"]
-
-    try:
-        messages = get_thread_messages(client, channel, thread_ts)
-    except Exception as e:
-        print(f"ERROR FETCHING THREAD: {e}")
-        return
-    
-    if not messages or f"<@{bot_id}>" not in messages[0].get("text", ""):
-        return
-
-    history = to_history(messages, bot_id)
-    if not history:
-        return
 
     answer = ask_gemini(history)
 
