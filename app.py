@@ -102,7 +102,7 @@ def handle_mention(event, client, context):
         client.chat_postMessage(
             channel=channel,
             thread_ts=thread_ts,
-            text="alisha cant let u waste her tokens :(",
+            text="only alisha can talk to me and you dont seem to be alisha :thinkk:",
         )
         return
 
@@ -133,7 +133,7 @@ def handle_message(event, client, context):
         if event.get("user") != allowed_id:
             client.chat_postMessage(
                 channel=channel,
-                text="alisha cant let u waste her tokens :pensiveline:",
+                text="only alisha can use me and youre not her :pensiveline:",
             )
             return
 
@@ -169,7 +169,7 @@ def handle_message(event, client, context):
         client.chat_postMessage(
             channel=channel,
             thread_ts=thread_ts,
-            text="alisha cant let u waste her tokens :pensiveline:",
+            text="only alisha can use me and youre not her :pensiveline:",
         )
         return
 
