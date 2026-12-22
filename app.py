@@ -10,6 +10,7 @@ from google import genai
 from slack_bolt import App
 from slack_bolt.adapter.fastapi import SlackRequestHandler
 from slack_sdk.errors import SlackApiError
+from slack_sdk import WebClient
 from web import router as web_router
 
 gemini = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
@@ -117,11 +118,12 @@ def try_channel_action(client, channel, thread_ts, text, bot_id):
                 client.conversations_invite(channel=channel, users=uid)
                 results.append(f"added <@{uid}>!")
             else:
-                client.conversations_kick(
-                    channel=channel,
-                    user=uid,
-                    token=os.environ.get("SLACK_USER_TOKEN"),
-                )
+                user_token = os.environ.get("SLACK_USER_TOKEN", "")
+                if not user_token.startswith("xoxp-"):
+                    results.append("`SLACK_USER_TOKEN` is missing or not an `xoxp-` token")
+                    continue
+                user_client = WebClient(token=user_token)
+                user_client.conversations_kick(channel=channel, user=uid)
                 results.append(f"kicked <@{uid}>!")
         except SlackApiError as e:
             err = e.response["error"]
@@ -266,12 +268,11 @@ def trigger_modal(client, trigger_id, channel_id, thread_ts=None):
                         "text": "what happened today?"
                     },
                     "element": {
-                        "type": "plain_text_input",
+                        "type": "rich_text_input",
                         "action_id": "details",
-                        "multiline": True,
                         "placeholder": {
                             "type": "plain_text",
-                            "text": "markdown is supported!"
+                            "text": "write your update..."
                         }
                     }
                 },
@@ -451,8 +452,7 @@ def submit_daily_update(ack, view, client):
     thread_ts = metadata.get("thread_ts")
 
     state = view["state"]["values"]
-    raw_details = state["daily_details"]["details"]["value"]
-    details = raw_details
+    details_block = state["daily_details"]["details"]["rich_text_value"]
 
     picture_block = state.get("daily_picture", {}).get("picture", {})
     picture_files = picture_block.get("files", [])
@@ -471,10 +471,7 @@ def submit_daily_update(ack, view, client):
                 )
             }
         },
-        {
-            "type": "markdown",
-            "text": details
-        }
+        details_block
     ]
 
     for picture in picture_files:
@@ -486,8 +483,8 @@ def submit_daily_update(ack, view, client):
             "alt_text": picture.get("name", "attached picture")
         })
 
-    # main_text = f"hi <!subteam^{group_id}>! here is what lisha has to say today!\n\n{details}"
-    main_text = f"hi hello people! here is what lisha has to say today:\n\n{details}"
+    # main_text = f"hi <!subteam^{group_id}>! here is what lisha has to say today!"
+    main_text = "hi hello people! here is what lisha has to say today!"
 
     post_kwargs = {
         "channel": channel_id,
