@@ -9,9 +9,11 @@ from fastapi import FastAPI, Request, Response
 from google import genai
 from slack_bolt import App
 from slack_bolt.adapter.fastapi import SlackRequestHandler
-from slack_sdk.errors import SlackApiError
 from slack_sdk import WebClient
+from slack_sdk.errors import SlackApiError
 from web import router as web_router
+
+ALLOWED_USER_ID = os.environ.get("ALISHA_SLACK_USER_ID")
 
 gemini = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
@@ -111,6 +113,18 @@ def try_channel_action(client, channel, thread_ts, text, bot_id):
     action = action_match.group(1)
     is_add = action in ("add", "invite")
 
+    user_client = None
+    if not is_add:
+        user_token = os.environ.get("SLACK_USER_TOKEN", "")
+        if not user_token.startswith("xoxp-"):
+            client.chat_postMessage(
+                channel=channel,
+                thread_ts=thread_ts,
+                text="`SLACK_USER_TOKEN` is missing or not an `xoxp-` token"
+            )
+            return True
+        user_client = WebClient(token=user_token)
+
     results = []
     for uid in target_ids:
         try:
@@ -118,11 +132,6 @@ def try_channel_action(client, channel, thread_ts, text, bot_id):
                 client.conversations_invite(channel=channel, users=uid)
                 results.append(f"added <@{uid}>!")
             else:
-                user_token = os.environ.get("SLACK_USER_TOKEN", "")
-                if not user_token.startswith("xoxp-"):
-                    results.append("`SLACK_USER_TOKEN` is missing or not an `xoxp-` token")
-                    continue
-                user_client = WebClient(token=user_token)
                 user_client.conversations_kick(channel=channel, user=uid)
                 results.append(f"kicked <@{uid}>!")
         except SlackApiError as e:
@@ -147,9 +156,8 @@ def handle_mention(event, client, context):
     bot_id = context["bot_user_id"]
     channel = event["channel"]
     thread_ts = event.get("thread_ts") or event["ts"]
-    allowed_id = os.environ.get("ALISHA_SLACK_USER_ID")
 
-    if event.get("user") != allowed_id:
+    if event.get("user") != ALLOWED_USER_ID:
         client.chat_postMessage(
             channel=channel,
             thread_ts=thread_ts,
@@ -181,10 +189,9 @@ def handle_message(event, client, context):
     channel_type = event.get("channel_type")
     thread_ts = event.get("thread_ts")
     text = event.get("text", "")
-    allowed_id = os.environ.get("ALISHA_SLACK_USER_ID")
 
     if channel_type == "im":
-        if event.get("user") != allowed_id:
+        if event.get("user") != ALLOWED_USER_ID:
             client.chat_postMessage(
                 channel=channel,
                 text="only alisha can use me and youre not her :pensiveline:",
@@ -205,9 +212,7 @@ def handle_message(event, client, context):
         )
         return
 
-    if not thread_ts:
-        return
-    if f"<@{bot_id}>" in text:
+    if not thread_ts or f"<@{bot_id}>" in text:
         return
 
     try:
@@ -219,7 +224,7 @@ def handle_message(event, client, context):
     if not messages or f"<@{bot_id}>" not in messages[0].get("text", ""):
         return
 
-    if event.get("user") != allowed_id:
+    if event.get("user") != ALLOWED_USER_ID:
         client.chat_postMessage(
             channel=channel,
             thread_ts=thread_ts,
@@ -316,10 +321,9 @@ def handle_lisha_delete(ack, body, client):
     ack()
 
     user_id = body["user_id"]
-    allowed_id = os.environ.get("ALISHA_SLACK_USER_ID")
     channel_id = body["channel_id"]
 
-    if user_id != allowed_id:
+    if user_id != ALLOWED_USER_ID:
         try:
             client.chat_postEphemeral(
                 channel=channel_id,
@@ -329,9 +333,8 @@ def handle_lisha_delete(ack, body, client):
         except Exception as e:
             print(f"ERROR SENDING DELETE WARNING: {e}")
         return
-    input_text = body.get("text", "").strip()
-    target_ts = extract_ts_from_input(input_text)
 
+    target_ts = extract_ts_from_input(body.get("text", "").strip())
     if not target_ts:
         try:
             client.chat_postEphemeral(
@@ -344,11 +347,7 @@ def handle_lisha_delete(ack, body, client):
         return
 
     try:
-        client.chat_delete(
-            channel=channel_id,
-            ts=target_ts
-        )
-
+        client.chat_delete(channel=channel_id, ts=target_ts)
         client.chat_postEphemeral(
             channel=channel_id,
             user=user_id,
@@ -370,12 +369,11 @@ def handle_button_click(ack, body, client):
     ack()
 
     clicker_user_id = body["user"]["id"]
-    allowed_user_id = os.environ.get("ALISHA_SLACK_USER_ID")
+    channel_id = body["channel"]["id"]
+    thread_ts = body["message"].get("thread_ts") or body["message"]["ts"]
 
-    if clicker_user_id != allowed_user_id:
+    if clicker_user_id != ALLOWED_USER_ID:
         try:
-            channel_id = body["channel"]["id"]
-            thread_ts = body["message"].get("thread_ts") or body["message"]["ts"]
             client.chat_postEphemeral(
                 channel=channel_id,
                 user=clicker_user_id,
@@ -386,9 +384,6 @@ def handle_button_click(ack, body, client):
             print(f"ERROR SENDING EPHEMERAL MSG: {e}")
         return
     try:
-        channel_id = body["channel"]["id"]
-        thread_ts = body["message"].get("thread_ts") or body["message"]["ts"]
-
         trigger_modal(
             client=client,
             trigger_id=body["trigger_id"],
@@ -403,11 +398,10 @@ def handle_button_click(ack, body, client):
 @app.post("/api/cron-checkpoint")
 async def cron_checkpoint():
     try:
-        user_id = os.environ.get("ALISHA_SLACK_USER_ID")
         channel_id = os.environ.get("SLACK_CHANNEL_ID")
         parent_msg = slack_app.client.chat_postMessage(
             channel=channel_id,
-            text=f"helloo <@{user_id}>! how was your dayy? :3"
+            text=f"helloo <@{ALLOWED_USER_ID}>! how was your dayy? :3"
         )
         parent_ts = parent_msg["ts"]
 
@@ -516,6 +510,7 @@ def submit_daily_update(ack, view, client):
 
     except Exception as e:
         print(f"ERROR POSTING DAILY UPDATE: {e}")
+
 
 @app.post("/slack/events")
 async def slack_events(req: Request):
