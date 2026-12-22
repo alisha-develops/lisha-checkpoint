@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request, Response
 from google import genai
 from slack_bolt import App
 from slack_bolt.adapter.fastapi import SlackRequestHandler
+from slack_sdk.errors import SlackApiError
 from web import router as web_router
 
 gemini = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
@@ -52,6 +53,7 @@ def to_history(messages, bot_id):
 
     return history
 
+
 def ask_gemini(history):
     try:
         interaction = gemini.interactions.create(
@@ -91,6 +93,49 @@ def run_gemini_reply(client, channel, bot_id, question, thread_ts=None, reply_in
     client.chat_postMessage(**post_kwargs)
 
 
+def try_channel_action(client, channel, thread_ts, text, bot_id):
+    """returns True if it handled an add/kick command, False to let gemini reply"""
+    action_match = re.match(
+        r"^(?:hey|hi|yo|pls|please|can you|could you)?[\s,]*(add|invite|kick|remove)\b",
+        text.lower().strip()
+    )
+    if not action_match:
+        return False
+
+    target_ids = re.findall(r"<@([UW][A-Z0-9]+)(?:\|[^>]+)?>", text)
+    target_ids = [uid for uid in target_ids if uid != bot_id]
+    if not target_ids:
+        return False
+
+    action = action_match.group(1)
+    is_add = action in ("add", "invite")
+
+    results = []
+    for uid in target_ids:
+        try:
+            if is_add:
+                client.conversations_invite(channel=channel, users=uid)
+                results.append(f"added <@{uid}>!")
+            else:
+                client.conversations_kick(channel=channel, user=uid)
+                results.append(f"kicked <@{uid}>!")
+        except SlackApiError as e:
+            err = e.response["error"]
+            if err == "already_in_channel":
+                results.append(f"<@{uid}> is already in here")
+            elif err == "not_in_channel":
+                results.append(f"<@{uid}> isn't in this channel")
+            else:
+                results.append(f"couldn't {action} <@{uid}> (`{err}`)")
+
+    client.chat_postMessage(
+        channel=channel,
+        thread_ts=thread_ts,
+        text="\n".join(results)
+    )
+    return True
+
+
 @slack_app.event("app_mention")
 def handle_mention(event, client, context):
     bot_id = context["bot_user_id"]
@@ -113,6 +158,9 @@ def handle_mention(event, client, context):
             thread_ts=thread_ts,
             text="yes?",
         )
+        return
+
+    if try_channel_action(client, channel, thread_ts, question, bot_id):
         return
 
     run_gemini_reply(client, channel, bot_id, question, thread_ts=thread_ts, reply_in_thread=True)
@@ -176,7 +224,8 @@ def handle_message(event, client, context):
     question = text.strip()
     if not question:
         return
-
+    if try_channel_action(client, channel, thread_ts, question, bot_id):
+        return
     run_gemini_reply(client, channel, bot_id, question, thread_ts=thread_ts, reply_in_thread=True)
 
 
