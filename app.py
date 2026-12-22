@@ -117,7 +117,11 @@ def try_channel_action(client, channel, thread_ts, text, bot_id):
                 client.conversations_invite(channel=channel, users=uid)
                 results.append(f"added <@{uid}>!")
             else:
-                client.conversations_kick(channel=channel, user=uid)
+                client.conversations_kick(
+                    channel=channel,
+                    user=uid,
+                    token=os.environ.get("SLACK_USER_TOKEN"),
+                )
                 results.append(f"kicked <@{uid}>!")
         except SlackApiError as e:
             err = e.response["error"]
