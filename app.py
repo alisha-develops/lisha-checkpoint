@@ -14,6 +14,7 @@ from slack_sdk.errors import SlackApiError
 from web import router as web_router
 
 ALLOWED_USER_ID = os.environ.get("ALISHA_SLACK_USER_ID")
+MUTE_WORDS = {"mute", "stop", "shush", "shhh" "quiet", "bye"}
 
 gemini = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
@@ -151,6 +152,18 @@ def try_channel_action(client, channel, thread_ts, text, bot_id):
     return True
 
 
+def is_thread_muted(messages, bot_id, current_ts):
+    for m in reversed(messages):
+        if m.get("ts") == current_ts:
+            continue
+        raw_text = m.get("text", "").strip()
+        if f"<@{bot_id}>" in raw_text:
+            return False
+        if m.get("user") == ALLOWED_USER_ID and raw_text.lower() in MUTE_WORDS:
+            return True
+    return False
+
+
 @slack_app.event("app_mention")
 def handle_mention(event, client, context):
     bot_id = context["bot_user_id"]
@@ -161,7 +174,7 @@ def handle_mention(event, client, context):
         client.chat_postMessage(
             channel=channel,
             thread_ts=thread_ts,
-            text="only alisha can talk to me and you dont seem to be alisha :thinkk:",
+            text="only alisha can use me and youre not her :pensiveline:",
         )
         return
 
@@ -215,6 +228,9 @@ def handle_message(event, client, context):
     if not thread_ts or f"<@{bot_id}>" in text:
         return
 
+    if event.get("user") != ALLOWED_USER_ID:
+        return
+
     try:
         messages = get_thread_messages(client, channel, thread_ts)
     except Exception as e:
@@ -224,17 +240,20 @@ def handle_message(event, client, context):
     if not messages or f"<@{bot_id}>" not in messages[0].get("text", ""):
         return
 
-    if event.get("user") != ALLOWED_USER_ID:
-        client.chat_postMessage(
-            channel=channel,
-            thread_ts=thread_ts,
-            text="only alisha can use me and youre not her :pensiveline:",
-        )
-        return
-
     question = text.strip()
     if not question:
         return
+
+    if question.lower() in MUTE_WORDS:
+        try:
+            client.reactions_add(channel=channel, name="mute", timestamp=event["ts"])
+        except Exception:
+            pass
+        return
+
+    if is_thread_muted(messages, bot_id, event["ts"]):
+        return
+
     if try_channel_action(client, channel, thread_ts, question, bot_id):
         return
     run_gemini_reply(client, channel, bot_id, question, thread_ts=thread_ts, reply_in_thread=True)
